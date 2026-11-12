@@ -1652,7 +1652,7 @@ function tmStop() {
 
 /* ───────────────── 增益技能倒计时 ─────────────────
    一个技能、一个 CD，按「放了」从现在开始倒数，到 0 自动进入下一轮。
-   剩 40 / 30 / 20 / 10 秒分别「嘀」1 / 2 / 3 / 4 下，越近越急（金 → 橙 → 红闪），到 0 换一个提示音。
+   剩 30 / 20 / 10 秒分别「嘀」1 / 2 / 3 下，一次比一次响（画面 金 → 橙 → 红闪），到 0 换一个提示音。
 
    声音**不靠 setInterval 去响**：浏览器窗口被游戏挡住或切到后台时，定时器会被放慢，
    严重时一分钟才跑一次，「剩 10 秒」会晚到甚至没了。所以「放了」那一刻就把接下来
@@ -1661,7 +1661,7 @@ function tmStop() {
 
    状态存本机 localStorage `mls_buff`，不上云：这是此刻在游戏里的实时状态，换台机器没有意义。 */
 const BUFF_KEY = 'mls_buff'
-const BUFF_ALERTS = [40, 30, 20, 10]
+const BUFF_ALERTS = [30, 20, 10]
 const BUFF_AHEAD = 10 * 60000       // 提前排多远的声音。要比「后台定时器最慢一分钟一跑」长得多
 function buffState() {
   let b = null
@@ -1699,15 +1699,16 @@ function buffTone(ctx, t, freq, dur, vol = 0.05) {
   o.start(t); o.stop(t + dur + 0.01)
   Buff.nodes.push({ g, end: t + dur })
 }
-// 剩几秒就「嘀」几下：40→1、30→2、20→3、10→4 —— 不用看屏幕，数声音就知道还剩多久。
-// 每下都短促、小声、同一个音高，靠下数区分
-const BUFF_BEEPS = { 40: 1, 30: 2, 20: 3, 10: 4 }
+// 剩 30 秒 1 下（弱）、20 秒 2 下（中）、10 秒 3 下（稍响）—— 不用看屏幕，数声音就知道还剩多久。
+// 同一个音高，靠下数和音量区分
+const BUFF_BEEPS = { 30: [1, 0.018], 20: [2, 0.03], 10: [3, 0.045] }   // [下数, 音量]
 function buffSound(ctx, t, sec) {
   if (sec === 0) {                       // 到 0：三个音往上走，和前面同音高的「嘀」一听就分得开
     buffTone(ctx, t, 784, 0.08, 0.04); buffTone(ctx, t + 0.1, 988, 0.08, 0.04); buffTone(ctx, t + 0.2, 1319, 0.14, 0.04)
     return
   }
-  for (let i = 0; i < (BUFF_BEEPS[sec] || 1); i++) buffTone(ctx, t + i * 0.11, 880, 0.05, 0.03)
+  const [n, vol] = BUFF_BEEPS[sec] || [1, 0.03]
+  for (let i = 0; i < n; i++) buffTone(ctx, t + i * 0.11, 880, 0.05, vol)
 }
 // 取消已经排好、还没播的声音：断开音量节点就静音了（不再调 stop()，有的浏览器重复 stop 会抛错）
 function buffClearSounds() {
@@ -1727,7 +1728,7 @@ function buffSchedule() {
     const end = b.at + (k + 1) * cd     // 第 k 轮结束 = 该放技能的时刻
     if (end - BUFF_ALERTS[0] * 1000 > horizon) break
     for (const sec of [...BUFF_ALERTS, 0]) {
-      if (sec * 1000 >= cd) continue     // CD 本身不到 40 秒，就没有「剩 40 秒」
+      if (sec * 1000 >= cd) continue     // CD 本身不到 30 秒，就没有「剩 30 秒」
       const at = end - sec * 1000
       if (at <= from || at > horizon) continue
       buffSound(ctx, ctx.currentTime + (at - now) / 1000, sec)
