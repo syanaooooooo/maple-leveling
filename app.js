@@ -266,6 +266,7 @@ function migrateChar(c) {
       changed = true
     }
   }
+  if (cleanSessions(c)) changed = true
   if (!Array.isArray(c.goals)) { c.goals = []; changed = true }
   // 以前的角色一定有目标；没有目标等级的（理论上不存在）算平日记录
   if (typeof c.goalOn !== 'boolean') { c.goalOn = !!(c.targetLevel && c.targetDate); changed = true }
@@ -273,6 +274,35 @@ function migrateChar(c) {
   // updated_at 抬高，压过另一台机器上可能更新的云端数据。下一次真实操作时一起存
   if (checkGoalDone(c)) changed = true
   return changed
+}
+// 旧版「终止」会把经验框里当时的内容当成最后一笔记下来（不提示）：
+//   · 框里是打了一半的数字（42.26 按一下退格就成了 4.22）→ 这次计时出现巨大负数
+//   · 框里没改 → 最后一笔到终止之间的时间按 0 经验算，忘关计时 3 小时 → 效率被拉到几千
+// 所以老存档末尾没涨（≤ 0）的打点去掉（连着几笔都是就都去掉），以最后一笔涨了的为准；
+// 去完不够两笔的空计时整条删掉。
+// 处理过的打 v:2，幂等；新版终止存下来的直接就是 v:2
+function cleanSessions(c) {
+  if (!Array.isArray(c.sessions)) return false
+  let changed = false
+  const keep = []
+  for (const s of c.sessions) {
+    if (s.v === 2) { keep.push(s); continue }
+    changed = true
+    const pts = (s.points || []).slice()
+    while (pts.length >= 2 && gainBetween(pts[pts.length - 2], pts[pts.length - 1]) <= 0) pts.pop()
+    if (pts.length < 2) continue
+    keep.push(sessionOf(pts, s))
+  }
+  if (changed) c.sessions = keep
+  return changed
+}
+// 由打点算出一条存档：时长到最后一笔为止
+function sessionOf(pts, base = {}) {
+  const ms = pts[pts.length - 1].ms
+  const gain = gainBetween(pts[0], pts[pts.length - 1])
+  const mapNames = [...new Set(segmentsOf(pts).map(sg => sg.map).filter(Boolean))]
+  const note = mapNames.length > 2 ? `${mapNames[0]} 等 ${mapNames.length} 张图` : mapNames.join(' / ')
+  return { ...base, v: 2, ms, gain, rate: rateOf(gain, ms), points: pts, note }
 }
 function migrateAll() {
   let changed = false
@@ -1472,7 +1502,7 @@ function timerPanel(c) {
        </div>
        ${chartHTML(pts)}`
     : (state === 'idle'
-      ? `<div class="hint" style="margin-top:8px">填好当前等级和经验，按「开始」（或在经验框里按<b>回车</b>）。中途随时「记一笔」—— 经验框里敲完数字按<b>回车</b>也行，暂停也会自动记一笔。开始后按 <b>空格</b> 暂停 / 继续。暂停中「记一笔」是修正暂停那一刻的读数，不会多出一段。</div>`
+      ? `<div class="hint" style="margin-top:8px">填好当前等级和经验，按「开始」（或在经验框里按<b>回车</b>）。中途随时「记一笔」—— 经验框里敲完数字按<b>回车</b>也行。开始后按 <b>空格</b> 暂停 / 继续。「终止」以最后一笔为准，之后的时间不算 —— 想算进去就先记一笔。</div>`
       : `<div class="hint" style="margin-top:8px">已经记了起点。再「记一笔」就能算出效率了 —— 经验框里敲完数字按<b>回车</b>就是记一笔。按 <b>空格</b> 暂停 / 继续。</div>`)
 
   return `<section class="panel">
@@ -1588,9 +1618,16 @@ function tmMark(silent) {
   const p = readTimerInput()
   const now = timerMs(t)
   const last = t.points[t.points.length - 1]
+  const fix = last && now - last.ms < 1000
+  // 比上一笔还少，十有八九是打错了（少打一位、升级了没改等级）。死亡掉经验的话照记
+  const ref = fix ? t.points[t.points.length - 2] : last
+  const drop = ref ? gainBetween(ref, p) : 0
+  if (drop < 0 && !confirm(`这一笔比上一笔还少 ${fmt(-drop)} 经验：\n\n` +
+      `上一笔  ${fmtPos(ref)}\n这一笔  ${fmtPos(p)}\n\n` +
+      `是不是打错了？死亡掉经验的话点「确定」照记。`)) return
   // 暂停中（或刚记完不到一秒）再记一笔，时间没走过，
   // 这应该是「修正上一笔的读数」而不是新增一笔 —— 新增会造出一个零时长的段
-  if (last && now - last.ms < 1000) {
+  if (fix) {
     Object.assign(last, p, { ms: now, at: new Date().toISOString() })
   } else {
     t.points.push({ ms: now, ...p, at: new Date().toISOString() })
@@ -1615,7 +1652,8 @@ function tmUndo() {
 
 function tmPause() {
   const c = activeChar(); const t = c.timer; if (!t || t.state !== 'running') return
-  tmMark(true)
+  // 不再顺手记一笔：那会把经验框里没打完的数字当成真读数。
+  // 暂停期间时间不走，下一笔记的时候这段时间照样算在里面，不会丢
   t.accumMs = timerMs(t); t.state = 'paused'
   save(); render()
 }
@@ -1626,22 +1664,24 @@ function tmResume() {
 }
 function tmStop() {
   const c = activeChar(); const t = c.timer; if (!t) return
-  if (t.state === 'running') tmMark(true)
-  const ms = timerMs(t)
+  // 以最后一次「记一笔」为准，不读经验框：框里可能是打了一半的数字（42.26 退一格 = 4.22），
+  // 以前就是这样记进了负数。最后一笔之后的时间也不算，免得忘关计时把效率拉低
   const pts = t.points
+  // 框里改过但没记的话问一句，并把框里的数亮出来 —— 是打了一半的数字一眼就看得出
+  const box = document.getElementById('tm-exp') ? readTimerInput() : null
+  const tail = pts[pts.length - 1]
+  if (box && (box.level !== tail.level || Math.abs(box.exp - tail.exp) > expAt(tail.level) / 10000 + 1) &&
+      confirm(`经验框里的 ${fmtPos(box)} 还没记。\n\n` +
+              `确定 = 先记上这一笔再终止\n取消 = 不记，以最后一笔 ${fmtPos(tail)} 为准`)) tmMark(true)
   if (pts.length < 2) {
-    if (!confirm('只有一个打点，算不出效率。直接丢掉这次计时？')) return
+    if (!confirm('只记了起点，算不出效率。直接丢掉这次计时？')) return
     c.timer = null; save(); render(); return
   }
-  const gain = gainBetween(pts[0], pts[pts.length - 1])
-  const mapNames = [...new Set(segmentsOf(pts).map(sg => sg.map).filter(Boolean))]
-  const note = mapNames.length > 2 ? `${mapNames[0]} 等 ${mapNames.length} 张图` : mapNames.join(' / ')
   c.sessions = c.sessions || []
-  c.sessions.push({
+  c.sessions.push(sessionOf(pts, {
     id: 's' + Date.now().toString(36),
     startedAt: pts[0].at, endedAt: new Date().toISOString(),
-    ms, gain, rate: rateOf(gain, ms), points: pts, note
-  })
+  }))
   // 顺手把最后一个打点记成一笔
   const last = pts[pts.length - 1]
   c.timer = null
